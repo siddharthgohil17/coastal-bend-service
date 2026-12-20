@@ -15,6 +15,15 @@ class DatabaseNotConfiguredError(RuntimeError):
     """Raised when DATABASE_URL is missing."""
 
 
+def to_async_database_url(url: str) -> str:
+    # Hosts like Render hand out "postgresql://" (or "postgres://") URLs;
+    # SQLAlchemy needs the asyncpg driver named in the scheme.
+    for prefix in ("postgresql://", "postgres://"):
+        if url.startswith(prefix):
+            return "postgresql+asyncpg://" + url[len(prefix):]
+    return url
+
+
 _engine: AsyncEngine | None = None
 _sessionmaker: async_sessionmaker[AsyncSession] | None = None
 
@@ -30,7 +39,7 @@ def get_engine() -> AsyncEngine:
                 "DATABASE_URL environment variable is not configured"
             )
         _engine = create_async_engine(
-            database_url,
+            to_async_database_url(database_url),
             echo=False,
             pool_pre_ping=True,
         )
