@@ -26,6 +26,8 @@ spec:
             - {name: PORT, value: "8000"}
             - {name: AUTO_INGEST_ON_STARTUP, value: "false"}
             - {name: DEMO_API_KEY, value: ""}
+            - {name: TODAY_20_ENABLED, value: "true"}
+            - {name: MEASURE_YEAR_END_DATE, value: "2026-12-31"}
           envFrom:
             - secretRef: {name: coastal-bend-secrets}
           readinessProbe:

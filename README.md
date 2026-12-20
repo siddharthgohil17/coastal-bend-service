@@ -22,6 +22,7 @@ curl -H "$KEY" "$BASE/v1/members?care_manager=Ito%20M.&limit=5"
 curl -H "$KEY" -H 'content-type: application/json' \
      -d '{"member_id":"SYN-M-019361"}' $BASE/v1/members/lookup
 curl -H "$KEY" "$BASE/v1/call-list?care_manager=Ito%20M.&limit=10"
+curl -H "$KEY" "$BASE/v1/today-20?care_manager=Ito%20M."
 curl -H "$KEY" -H 'content-type: application/json' \
      -d '{"member_id":"SYN-M-612556","outcome":"no_answer","idempotency_key":"demo-call-1"}' \
      $BASE/v1/outcomes
@@ -35,7 +36,8 @@ curl -H "$KEY" -H 'content-type: application/json' \
 | `GET /admin/status` | Demo-tenant dashboard: health, totals, every ingest run broken into batches (page 1-3, claims, duplicate check) and a "Run ingest" panel. Aggregates only |
 | `POST /v1/members/lookup` | Member by ID. ID goes in the body so it never appears in URLs or access logs |
 | `GET /v1/members` | Search: `care_manager`, `risk_level`, `gap`, `limit`, `offset` |
-| `GET /v1/call-list` | Prioritised call list for one care manager, with exclusions and reasons |
+| `GET /v1/call-list` | Prioritised call list for one care manager, with exclusions and reasons (unchanged) |
+| `GET /v1/today-20` | Today's 20: top 20 callable members with the measure-year deadline weight and a score breakdown (`care_manager` optional) |
 | `POST /v1/outcomes` | Log a contact outcome (`reached`, `voicemail`, `no_answer`, `wrong_number`) |
 | `GET /metrics` | Prometheus-style request counters |
 
@@ -49,7 +51,7 @@ pip install -r requirements.txt
 alembic upgrade head
 python -m app.cli ingest                # seed the demo tenant (replay-safe)
 uvicorn app.main:app --port 8001        # http://127.0.0.1:8001/docs
-python -m pytest -v                     # 37 tests, needs the database
+python -m pytest -v                     # 58 tests, needs the database
 ```
 
 Docker image: `docker build -t coastal-bend-service .`; the container runs `alembic upgrade head`
@@ -57,7 +59,8 @@ then serves on `$PORT` (default 8000). A Kubernetes example is in `k8s/deploymen
 
 Configuration: `DATABASE_URL` (plain `postgresql://` is accepted), `DEMO_API_KEY`,
 `TENANT_API_KEYS="id:Name:key;..."` for real tenants, `RATE_LIMIT_PER_MINUTE`,
-`DEMO_RATE_LIMIT_PER_MINUTE`, `MEASURE_YEAR` (2026), `AUTO_INGEST_ON_STARTUP` (default `false`).
+`DEMO_RATE_LIMIT_PER_MINUTE`, `MEASURE_YEAR` (2026), `AUTO_INGEST_ON_STARTUP` (default `false`),
+`TODAY_20_ENABLED` (default `true`), `MEASURE_YEAR_END_DATE` (default `2026-12-31`).
 
 ## How it works
 
@@ -106,6 +109,39 @@ looked-up member ID never reaches the logs.
 position and reason; the batch continues. Every merge decision is written to
 `merge_decisions` (decision + changed field names, no values).
 
+## Today's 20 (Stage 3)
+
+`GET /v1/today-20` is a **separate, additive** endpoint. `GET /v1/call-list` is untouched:
+same ranking, same response, not affected by the flag or the deadline. Existing clients
+need no change.
+
+| | `/v1/call-list` | `/v1/today-20` |
+|---|---|---|
+| Scope | one care manager (required) | one care manager, or the whole tenant |
+| Size | `limit` (default 50) | at most 20 |
+| Eligibility and safety exclusions | yes | same rules (shared code) |
+| Deadline weight | no | flat 1.5x when the measure year ends in < 30 days |
+| Scores in response | no | `score_breakdown`, `base_score`, `multiplier`, `final_score` |
+| `TODAY_20_ENABLED` | ignored | `true`: deadline weight applies; `false`: endpoint still works, unweighted (1.0x) |
+
+**Score.** The call list sorts by risk, then open-gap count, then contact age (never
+contacted first, then oldest attempt). Today's 20 turns that order into a number without
+changing it: `base_score = 10000 x risk_rank + 100 x open_gaps + contact_age_points (0-99)`.
+A test checks that ranking by `base_score` gives exactly the call-list order.
+
+**Deadline weight (decided by Kwame).** The end date comes from `MEASURE_YEAR_END_DATE`,
+not the member export. When it is strictly fewer than 30 days after `as_of` (29 days:
+1.5x, 30 or 31 days: 1.0x), `final_score = base_score x 1.5`; otherwise x 1.0. The
+multiplier is flat and the same for every eligible member, so it raises the scores but
+does not reorder members; Today's 20 is therefore the top 20 in call-list order. If the
+business later wants the weight to reorder (for example only for some gaps), it changes
+in one function (`member_multiplier`).
+
+**Feature flag.** `TODAY_20_ENABLED` controls the deadline weight only. `false` keeps
+`/v1/today-20` available and returns the top 20 by the original unweighted score
+(`multiplier` 1.0, `deadline_weight_enabled: false`). `/v1/call-list` is identical with
+the flag on or off (tested).
+
 ## Assumptions
 
 - The export has no per-record timestamp, so a member record's event time is the page's
@@ -146,7 +182,7 @@ position and reason; the batch continues. Every merge decision is written to
 
 ## Tests
 
-`python -m pytest -v` (37 tests, run in CI against Postgres on every push): replay safety,
+`python -m pytest -v` (58 tests, run in CI against Postgres on every push): replay safety,
 event time beating file order, sticky death, exact-gap claim closing, claim before member,
 dead letter, duplicates flagged not merged, tenant isolation for lookup, search, call list,
 outcomes and status, opt-out/deceased/unknown suppression, duplicate-of-suppressed

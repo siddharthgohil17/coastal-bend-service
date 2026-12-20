@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import TenantContext, get_session, get_tenant
 from app.schemas.source import Outcome, RiskLevel
 from app.services import members as svc
+from app.services import today20
 from app.services.ingest import IngestBusy, bundled_files, ingest_files
 
 router = APIRouter(prefix="/v1")
@@ -66,7 +67,11 @@ async def search_members(
     }
 
 
-@router.get("/call-list", tags=["Call list"])
+@router.get(
+    "/call-list",
+    tags=["Call list"],
+    summary="Prioritised call list for one care manager (unchanged ranking, no deadline weight)",
+)
 async def get_call_list(
     care_manager: str = Query(min_length=1, max_length=100),
     limit: int = Query(default=25, ge=1, le=200),
@@ -74,7 +79,35 @@ async def get_call_list(
     tenant: TenantContext = Depends(get_tenant),
     s: AsyncSession = Depends(get_session),
 ):
+    """Order: risk desc, open gaps desc, never contacted first, then oldest last attempt.
+
+    Lists excluded members with reasons. Not affected by the Today's 20 deadline weight
+    or the TODAY_20_ENABLED flag (which only controls the Today's 20 deadline weight).
+    """
     return await svc.call_list(s, tenant.id, care_manager, _as_of(as_of), limit)
+
+
+@router.get(
+    "/today-20",
+    tags=["Call list"],
+    summary="Today's 20: top 20 callable members with measure-year deadline weight",
+)
+async def get_todays_20(
+    care_manager: str | None = Query(
+        default=None, max_length=100, description="Limit to one care manager; omit for the whole tenant"
+    ),
+    as_of: datetime | None = Query(default=None, description="Evaluate deadline and cooldown at this time"),
+    tenant: TenantContext = Depends(get_tenant),
+    s: AsyncSession = Depends(get_session),
+):
+    """Separate from `/v1/call-list` (unchanged). Same eligibility and safety exclusions.
+
+    Ranks by `final_score = base_score x multiplier`, where the multiplier is a flat 1.5
+    when `MEASURE_YEAR_END_DATE` is fewer than 30 days after `as_of`, otherwise 1.0.
+    Returns at most 20 members. `TODAY_20_ENABLED=false` turns the deadline weight off:
+    the endpoint keeps working and ranks by the unweighted score (multiplier 1.0).
+    """
+    return await today20.todays_20(s, tenant.id, care_manager, _as_of(as_of))
 
 
 @router.post("/outcomes", status_code=201, tags=["Outcomes"])
