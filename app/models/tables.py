@@ -51,6 +51,8 @@ class IngestRun(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     files: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     counts: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    # Per-batch breakdown: one entry per page/file/phase with its own counts.
+    steps: Mapped[list] = mapped_column(JSONB, nullable=False, server_default="[]")
     error: Mapped[str | None] = mapped_column(Text)
 
 

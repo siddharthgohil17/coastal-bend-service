@@ -365,6 +365,12 @@ async def tenant_status(s: AsyncSession, tenant_id: str) -> dict:
                 "finished_at": r.finished_at,
                 "files": r.files,
                 "summary": summarize(r.counts or {}),
+                "steps": r.steps or [],
+                "duration_ms": (
+                    round((r.finished_at - r.started_at).total_seconds() * 1000, 1)
+                    if r.finished_at
+                    else None
+                ),
                 "counts": r.counts,
                 "error": r.error,
             }

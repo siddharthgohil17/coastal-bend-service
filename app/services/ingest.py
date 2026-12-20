@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import os
+import time as clock
 import uuid
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, time
@@ -100,6 +101,7 @@ class _Run:
         self.tenant_id = tenant_id
         self.run_id = run_id
         self.counts: Counter = Counter()
+        self.steps: list[dict] = []
         self.closed: dict[str, set[str]] = defaultdict(set)
 
     async def load_closures(self) -> None:
@@ -135,6 +137,21 @@ class _Run:
                 decision=decision,
                 detail=detail,
             )
+        )
+
+    async def step(self, name: str, kind: str, work) -> None:
+        """Run one batch (a file or a phase) and record its own counts and timing."""
+        before = Counter(self.counts)
+        started = clock.perf_counter()
+        await work
+        delta = {k: v - before.get(k, 0) for k, v in self.counts.items() if v - before.get(k, 0)}
+        self.steps.append(
+            {
+                "step": name,
+                "kind": kind,
+                "duration_ms": round((clock.perf_counter() - started) * 1000, 1),
+                "summary": step_summary(kind, delta),
+            }
         )
 
     async def members_page(self, path: Path) -> None:
@@ -337,16 +354,21 @@ async def ingest_files(
             await run.load_closures()
             # Order inside a run does not matter for the result: event time decides.
             for path in member_files:
-                await run.members_page(path)
+                await run.step(path.name, "members", run.members_page(path))
             for path in claim_files:
-                await run.claims(path)
-            await run.flag_duplicates()
+                await run.step(path.name, "claims", run.claims(path))
+            await run.step("possible-duplicate check", "duplicates", run.flag_duplicates())
 
             counts = dict(sorted(run.counts.items()))
             await s.execute(
                 update(IngestRun)
                 .where(IngestRun.id == run_id)
-                .values(status="succeeded", finished_at=datetime.now(UTC), counts=counts)
+                .values(
+                    status="succeeded",
+                    finished_at=datetime.now(UTC),
+                    counts=counts,
+                    steps=run.steps,
+                )
             )
     except Exception as exc:
         reason = "another ingest is running" if isinstance(exc, IngestBusy) else type(exc).__name__
@@ -364,8 +386,33 @@ async def ingest_files(
         "run_id": run_id,
         "status": "succeeded",
         "summary": summarize(counts),
+        "steps": run.steps,
         "counts": counts,
     }
+
+
+def step_summary(kind: str, d: dict) -> dict:
+    """Per-batch counts (aggregate only)."""
+    g = lambda key: int(d.get(key, 0))  # noqa: E731
+    if kind == "members":
+        return {
+            "received": g("members.received"),
+            "inserted_new": g("members.insert"),
+            "updated_existing": g("members.update") + g("members.conflict")
+            + g("members.stale+sticky") + g("members.unchanged+sticky"),
+            "replays_skipped": g("members.replayed"),
+            "older_events_ignored": g("members.stale"),
+            "rejected_invalid": g("northstar_members.rejected"),
+        }
+    if kind == "claims":
+        return {
+            "received": g("claims.received"),
+            "processed_new": g("claims.stored"),
+            "replays_skipped": g("claims.replayed"),
+            "gaps_closed": g("claims.gap_closed"),
+            "rejected_invalid": g("claims_recent.rejected"),
+        }
+    return {"pairs_flagged_for_review": g("duplicates.flagged"), "auto_merged": 0}
 
 
 def summarize(counts: dict) -> dict:

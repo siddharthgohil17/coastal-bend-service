@@ -197,3 +197,24 @@ async def test_ingest_endpoint_reports_clear_feedback(client, make_tenant):
 
     status = (await client.get("/v1/admin/status", headers=h(key))).json()
     assert [r["summary"]["members"]["replays_skipped"] for r in status["ingest_runs"]] == [115, 0]
+
+
+async def test_ingest_reports_each_batch_step(client, make_tenant):
+    _, key = await make_tenant()
+    body = (await client.post("/v1/admin/ingest", headers=h(key))).json()
+    assert [s["step"] for s in body["steps"]] == [
+        "members_page_1.json",
+        "members_page_2.json",
+        "members_page_3.json",
+        "recent_claims.json",
+        "possible-duplicate check",
+    ]
+    assert [s["summary"].get("inserted_new") for s in body["steps"][:3]] == [50, 50, 15]
+    assert body["steps"][3]["summary"]["gaps_closed"] == 4
+    assert body["steps"][4]["summary"] == {"pairs_flagged_for_review": 3, "auto_merged": 0}
+
+
+async def test_public_status_json_has_no_member_data(client):
+    body = (await client.get("/admin/status.json")).text
+    assert "SYN-M-" not in body
+    assert "555-" not in body
