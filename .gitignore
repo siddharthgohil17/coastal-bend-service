@@ -5,3 +5,8 @@ __pycache__/
 .env
 .env.*
 *.log
+
+# Local assessment notes (never commit)
+coastal_bend_project_handoff.md
+innovaccer_sde3_stage1_stage2_notes.md
+api_quickstart.md

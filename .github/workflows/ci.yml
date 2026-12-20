@@ -10,6 +10,24 @@ jobs:
   test-and-build:
     runs-on: ubuntu-latest
 
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: coastal_bend_test
+          POSTGRES_USER: coastal_ci
+          POSTGRES_PASSWORD: coastal_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U coastal_ci -d coastal_bend_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql+asyncpg://coastal_ci:coastal_ci_password@localhost:5432/coastal_bend_test
+
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
