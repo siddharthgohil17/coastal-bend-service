@@ -1,16 +1,30 @@
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import PlainTextResponse
 from sqlalchemy import text
 
+from app.api import admin_page, routes
+from app.core.logging import RequestLogMiddleware, configure_logging, http_requests
+from app.core.tenants import bootstrap_tenants, demo_tenant_id
 from app.db.session import DatabaseNotConfiguredError, dispose_engine, get_engine
 
+configure_logging()
 logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    try:
+        await bootstrap_tenants()
+        if os.getenv("AUTO_INGEST_ON_STARTUP", "false").lower() == "true":
+            from app.services.ingest import bundled_files, ingest_files
+
+            await ingest_files(demo_tenant_id(), *bundled_files())
+    except Exception as exc:  # keep serving /health even if the DB is not ready
+        logger.error("startup tasks failed", extra={"error": type(exc).__name__})
     yield
     await dispose_engine()
 
@@ -21,6 +35,9 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+app.add_middleware(RequestLogMiddleware)
+app.include_router(routes.router)
+app.include_router(admin_page.router)
 
 
 def _not_ready(database_state: str) -> HTTPException:
@@ -51,3 +68,11 @@ async def readiness():
         raise _not_ready("unavailable")
 
     return {"status": "ready", "database": "connected"}
+
+
+@app.get("/metrics", response_class=PlainTextResponse, tags=["Health"])
+async def metrics():
+    lines = ["# TYPE http_requests_total counter"]
+    for (method, route, status), n in sorted(http_requests.items()):
+        lines.append(f'http_requests_total{{method="{method}",route="{route}",status="{status}"}} {n}')
+    return "\n".join(lines) + "\n"
