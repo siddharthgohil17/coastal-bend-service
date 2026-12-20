@@ -167,14 +167,41 @@ async def test_demo_tenant_is_rate_limited(client, make_tenant, monkeypatch):
     assert codes == [200, 200, 200, 429]
 
 
-async def test_member_id_never_appears_in_request_logs(client, make_tenant, write_page, caplog):
+async def test_logs_contain_no_member_data_or_bodies(client, make_tenant, write_page, caplog):
     tenant_id, key = await make_tenant()
-    await ingest_files(tenant_id, [write_page("p.json", "2026-12-10", [member("SYN-M-600001")])], [])
-    caplog.set_level("INFO")
+    rec = member(
+        "SYN-M-600001", first_name="Zebulon", last_name="Quixwright", phone="(303) 555-0199",
+        care_manager="Logcheck Z.",
+    )
+    caplog.set_level("DEBUG")
+    await ingest_files(tenant_id, [write_page("p.json", "2026-12-10", [rec])], [])
     await client.post("/v1/members/lookup", json={"member_id": "SYN-M-600001"}, headers=h(key))
-    for record in caplog.records:
-        assert "SYN-M-600001" not in record.getMessage()
-        assert "SYN-M-600001" not in str(record.__dict__)
+    await client.get("/v1/members", params={"care_manager": "Logcheck Z."}, headers=h(key))
+    await client.get("/v1/call-list", params={"care_manager": "Logcheck Z."}, headers=h(key))
+    await client.post(
+        "/v1/outcomes", json={"member_id": "SYN-M-600001", "outcome": "reached"}, headers=h(key)
+    )
+    await client.post("/v1/members/lookup", json={"member_id": "SYN-M-999999"}, headers=h(key))  # 404 path
+
+    app_records = [r for r in caplog.records if r.name.startswith("app")]
+    assert app_records, "expected structured app logs"
+    forbidden = ["SYN-M-600001", "SYN-M-999999", "Zebulon", "Quixwright", "555-0199", '"outcome"', "reached"]
+    for record in app_records:
+        text = record.getMessage() + " " + str(record.__dict__)
+        for value in forbidden:
+            assert value not in text, f"{value!r} leaked into log {record.name}"
+    routes = {getattr(r, "route", None) for r in app_records}
+    assert "/v1/members/lookup" in routes  # route template logged, not the values
+
+
+async def test_ingest_cannot_be_triggered_without_a_valid_key(client):
+    assert (await client.post("/v1/admin/ingest")).status_code == 401
+    assert (await client.post("/v1/admin/ingest", headers=h("not-a-key"))).status_code == 401
+
+
+async def test_public_status_page_has_no_member_data(client, make_tenant):
+    html_page = (await client.get("/admin/status")).text
+    assert "SYN-M-" not in html_page and "555-" not in html_page
 
 
 async def test_ingest_endpoint_reports_clear_feedback(client, make_tenant):
@@ -218,3 +245,65 @@ async def test_public_status_json_has_no_member_data(client):
     body = (await client.get("/admin/status.json")).text
     assert "SYN-M-" not in body
     assert "555-" not in body
+
+
+# --- newer exports vs suppression (source authority + event time) ---------------
+
+OPTED_OUT = {"phone": True, "sms": False, "do_not_contact": True}
+OPTED_IN = {"phone": True, "sms": False, "do_not_contact": False}
+
+
+async def _reasons(client, key, member_id):
+    d = (await client.post("/v1/members/lookup", json={"member_id": member_id}, headers=h(key))).json()
+    return d["not_callable_reasons"], d
+
+
+async def test_newer_export_never_clears_death(client, make_tenant, write_page):
+    tenant_id, key = await make_tenant()
+    await ingest_files(tenant_id, [write_page("a.json", "2026-12-01", [member("SYN-M-700001", deceased_date="2026-11-20")])], [])
+    await ingest_files(tenant_id, [write_page("b.json", "2026-12-10", [member("SYN-M-700001", deceased_date=None)])], [])
+    reasons, d = await _reasons(client, key, "SYN-M-700001")
+    assert d["deceased_date"] == "2026-11-20" and "deceased" in reasons
+
+
+async def test_opt_out_only_lifted_by_newer_authoritative_export(client, make_tenant, write_page):
+    tenant_id, key = await make_tenant()
+    await ingest_files(tenant_id, [write_page("out.json", "2026-12-10", [member("SYN-M-700002", contact_prefs=OPTED_OUT)])], [])
+
+    # Older Northstar export saying "opted in" is stale: opt-out stays.
+    await ingest_files(tenant_id, [write_page("older.json", "2026-12-01", [member("SYN-M-700002", contact_prefs=OPTED_IN)])], [])
+    assert "opted_out" in (await _reasons(client, key, "SYN-M-700002"))[0]
+
+    # Claims and contact outcomes never change opt-out.
+    await client.post("/v1/outcomes", json={"member_id": "SYN-M-700002", "outcome": "reached",
+                      "contacted_at": "2026-11-01T10:00:00Z"}, headers=h(key))
+    assert "opted_out" in (await _reasons(client, key, "SYN-M-700002"))[0]
+
+    # A newer Northstar export (the opt-out authority) may record re-consent.
+    await ingest_files(tenant_id, [write_page("newer.json", "2026-12-15", [member("SYN-M-700002", contact_prefs=OPTED_IN)])], [])
+    assert "opted_out" not in (await _reasons(client, key, "SYN-M-700002"))[0]
+
+
+async def test_wrong_number_not_cleared_by_export_with_older_contact(client, make_tenant, write_page):
+    tenant_id, key = await make_tenant()
+    await ingest_files(tenant_id, [write_page("a.json", "2026-12-10", [member("SYN-M-700003")])], [])
+    await client.post("/v1/outcomes", json={"member_id": "SYN-M-700003", "outcome": "wrong_number",
+                      "contacted_at": "2026-12-12T10:00:00Z"}, headers=h(key))
+    # Newer export, but its last contact is older than our logged wrong_number.
+    await ingest_files(tenant_id, [write_page("b.json", "2026-12-14", [member(
+        "SYN-M-700003", last_contact_at="2026-12-05T10:00:00Z", last_contact_outcome="voicemail")])], [])
+    reasons, d = await _reasons(client, key, "SYN-M-700003")
+    assert d["last_contact_outcome"] == "wrong_number" and "wrong_number_verify_phone" in reasons
+
+
+async def test_duplicate_safety_exclusion_survives_newer_export(client, make_tenant, write_page):
+    tenant_id, key = await make_tenant()
+    pair = lambda snap: write_page(f"p{snap}.json", snap, [  # noqa: E731
+        member("SYN-M-700004", first_name="Clifford", last_name="Lomeli"),
+        member("SYN-M-700005", first_name="Cliff", last_name="Lomeli", contact_prefs=OPTED_OUT),
+    ])
+    await ingest_files(tenant_id, [pair("2026-12-10")], [])
+    await ingest_files(tenant_id, [pair("2026-12-15")], [])  # newer export, same people
+    reasons, d = await _reasons(client, key, "SYN-M-700004")
+    assert reasons == ["possible_duplicate_of_suppressed_member"]
+    assert d["contact_prefs"]["do_not_contact"] is False  # status never copied

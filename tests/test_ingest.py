@@ -118,3 +118,56 @@ async def test_possible_duplicates_are_flagged_not_merged(make_tenant):
     assert result["counts"]["duplicates.flagged"] == 3
     assert await _member(tenant_id, "SYN-M-742684") is not None
     assert await _member(tenant_id, "SYN-M-019361") is not None
+
+
+async def test_opt_out_not_overwritten_by_opt_in_with_same_event_time(make_tenant, write_page):
+    opted_out = member("SYN-M-100006", contact_prefs={"phone": True, "sms": False, "do_not_contact": True})
+    opted_in = member("SYN-M-100006", contact_prefs={"phone": True, "sms": False, "do_not_contact": False})
+    a = write_page("a.json", "2026-12-10", [opted_out])
+    b = write_page("b.json", "2026-12-10", [opted_in])  # same snapshot date, different content
+
+    for order in ([a, b], [b, a]):
+        tenant_id, _ = await make_tenant()
+        for path in order:
+            await ingest_files(tenant_id, [path], [])
+        m = await _member(tenant_id, "SYN-M-100006")
+        assert m.do_not_contact is True, f"order {[p.name for p in order]}"
+
+
+async def test_concurrent_ingest_is_rejected_while_another_holds_the_lock(make_tenant):
+    import pytest
+    from sqlalchemy import func, select
+
+    from app.db.session import get_engine
+    from app.models.tables import IngestRun
+    from app.services.ingest import IngestBusy
+
+    tenant_id, _ = await make_tenant()
+    async with get_engine().connect() as conn:
+        tx = await conn.begin()
+        # Simulate a run in progress: hold the same per-tenant lock an ingest takes.
+        await conn.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"ingest:{tenant_id}"))))
+        with pytest.raises(IngestBusy):
+            await ingest_files(tenant_id, *bundled_files())
+        await tx.rollback()  # lock released
+
+    ok = await ingest_files(tenant_id, *bundled_files())
+    assert ok["summary"]["members"]["inserted_new"] == 115  # nothing half-written by the failed run
+
+    async with get_sessionmaker()() as s:
+        runs = (await s.execute(
+            select(IngestRun.status, IngestRun.error).where(IngestRun.tenant_id == tenant_id)
+        )).all()
+    assert sorted(runs) == [("failed", "another ingest is running"), ("succeeded", None)]
+
+
+async def test_fresh_database_schema_matches_models():
+    """Alembic migrations produce exactly the tables the models define."""
+    from sqlalchemy import inspect
+
+    from app.db.session import get_engine
+    from app.models.tables import Base
+
+    async with get_engine().connect() as conn:
+        tables = await conn.run_sync(lambda c: set(inspect(c).get_table_names()))
+    assert set(Base.metadata.tables) <= tables

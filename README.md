@@ -49,7 +49,7 @@ pip install -r requirements.txt
 alembic upgrade head
 python -m app.cli ingest                # seed the demo tenant (replay-safe)
 uvicorn app.main:app --port 8001        # http://127.0.0.1:8001/docs
-python -m pytest -v                     # 28 tests, needs the database
+python -m pytest -v                     # 37 tests, needs the database
 ```
 
 Docker image: `docker build -t coastal-bend-service .`; the container runs `alembic upgrade head`
@@ -110,7 +110,9 @@ position and reason; the batch continues. Every merge decision is written to
 
 - The export has no per-record timestamp, so a member record's event time is the page's
   `snapshot_date` (a record `updated_at` is used if a source provides one).
-- This export is Northstar, authoritative for opt-out; the newest Northstar value wins.
+- This export is Northstar, authoritative for opt-out. Only a **newer** Northstar record can
+  change `do_not_contact` (e.g. a member re-consents). Older records, same-time records,
+  claims and contact outcomes never clear an opt-out. A death is never cleared.
   No state eligibility file was supplied, so eligibility is not modelled.
 - Claims have no claim ID; the content hash is the idempotency key.
 - A closed gap stays closed for the measure year even if a later snapshot still lists it.
@@ -133,20 +135,25 @@ position and reason; the batch continues. Every merge decision is written to
 
 - Postgres row-level security as a second isolation layer (isolation is enforced in the
   service layer and tested).
-- Endpoints to resolve duplicate reviews and to mark a phone as verified.
+- Endpoints to resolve duplicate reviews and to mark a phone as verified. Until then a
+  flagged pair stays excluded across newer exports, and a `wrong_number` stays until a
+  newer contact attempt is recorded (an export with an older contact does not clear it).
 - Per-field provenance table (record-level event time + source record link + audit instead).
 - Fetching from the live API with paging and `Retry-After` (files are the exact API export).
-- Rate limit is per process; production would use a shared store.
+- Rate limit is in process: each instance counts separately and resets on restart, so two
+  instances would allow 2× the limit. Production would use a shared limiter (e.g. Redis).
 - API keys rather than user auth with roles.
 
 ## Tests
 
-`python -m pytest -v` (28 tests, run in CI against Postgres on every push): replay safety,
+`python -m pytest -v` (37 tests, run in CI against Postgres on every push): replay safety,
 event time beating file order, sticky death, exact-gap claim closing, claim before member,
 dead letter, duplicates flagged not merged, tenant isolation for lookup, search, call list,
 outcomes and status, opt-out/deceased/unknown suppression, duplicate-of-suppressed
 exclusion, outcome idempotency and persistence across a restart, 7-day cooldown,
-wrong-number verification, invalid outcome, demo rate limit, no member ID in logs, ingest
+wrong-number verification, newer exports never clearing death/opt-out/duplicate or
+wrong-number suppression contrary to the rules, same-time opt-out, concurrent ingest
+rejected by the lock, invalid outcome, demo rate limit, no member data in logs, ingest
 feedback, health/readiness with and without a database.
 
 ## Architecture note: scaling to 5M records per tenant
