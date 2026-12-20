@@ -10,3 +10,4 @@ __pycache__/
 coastal_bend_project_handoff.md
 innovaccer_sde3_stage1_stage2_notes.md
 api_quickstart.md
+!.env.example

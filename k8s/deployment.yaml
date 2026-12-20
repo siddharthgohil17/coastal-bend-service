@@ -1,0 +1,49 @@
+# Example Kubernetes deployment. Secrets (DATABASE_URL, API keys) come from a Secret
+# created out of band, e.g.:
+#   kubectl create secret generic coastal-bend-secrets \
+#     --from-literal=DATABASE_URL=... --from-literal=TENANT_API_KEYS=...
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coastal-bend-service
+  labels: {app: coastal-bend-service}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: coastal-bend-service}
+  template:
+    metadata:
+      labels: {app: coastal-bend-service}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: api
+          image: ghcr.io/siddharthgohil17/coastal-bend-service:latest
+          ports:
+            - containerPort: 8000
+          env:
+            - {name: PORT, value: "8000"}
+            - {name: AUTO_INGEST_ON_STARTUP, value: "false"}
+            - {name: DEMO_API_KEY, value: ""}
+          envFrom:
+            - secretRef: {name: coastal-bend-secrets}
+          readinessProbe:
+            httpGet: {path: /ready, port: 8000}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 20
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: coastal-bend-service
+spec:
+  selector: {app: coastal-bend-service}
+  ports:
+    - port: 80
+      targetPort: 8000
