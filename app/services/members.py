@@ -8,6 +8,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.ingest import summarize
 from app.models.tables import (
     Claim,
     ContactOutcome,
@@ -354,6 +355,8 @@ async def tenant_status(s: AsyncSession, tenant_id: str) -> dict:
         "claims_stored": claims,
         "contact_outcomes_logged": outcomes,
         "possible_duplicate_pairs_pending_review": dup_pending,
+        "possible_duplicates_note": "Flagged for manual review; never merged automatically.",
+        "scope": "This tenant only. Nothing is compared or merged across tenants.",
         "ingest_runs": [
             {
                 "run_id": r.id,
@@ -361,6 +364,7 @@ async def tenant_status(s: AsyncSession, tenant_id: str) -> dict:
                 "started_at": r.started_at,
                 "finished_at": r.finished_at,
                 "files": r.files,
+                "summary": summarize(r.counts or {}),
                 "counts": r.counts,
                 "error": r.error,
             }

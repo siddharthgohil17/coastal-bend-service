@@ -360,7 +360,63 @@ async def ingest_files(
         raise
 
     logger.info("ingest finished", extra={"run_id": run_id, "tenant_id": tenant_id, "counts": counts})
-    return {"run_id": run_id, "status": "succeeded", "counts": counts}
+    return {
+        "run_id": run_id,
+        "status": "succeeded",
+        "summary": summarize(counts),
+        "counts": counts,
+    }
+
+
+def summarize(counts: dict) -> dict:
+    """Readable, aggregate-only feedback for one run (no member data)."""
+    c = lambda key: int(counts.get(key, 0))  # noqa: E731
+    members = {
+        "received": c("members.received"),
+        "inserted_new": c("members.insert"),
+        "updated_existing": c("members.update") + c("members.conflict")
+        + c("members.stale+sticky") + c("members.unchanged+sticky"),
+        "replays_skipped": c("members.replayed"),
+        "older_events_ignored": c("members.stale"),
+        "same_time_conflicts_kept_safer_value": c("members.conflict"),
+        "rejected_invalid": c("northstar_members.rejected"),
+    }
+    claims = {
+        "received": c("claims.received"),
+        "processed_new": c("claims.stored"),
+        "replays_skipped": c("claims.replayed"),
+        "gaps_closed": c("claims.gap_closed"),
+        "no_matching_open_gap": c("claims.no_matching_open_gap"),
+        "waiting_for_member_record": c("claims.member_not_yet_known"),
+        "outside_measure_year": c("claims.outside_measure_year"),
+        "rejected_invalid": c("claims_recent.rejected"),
+    }
+    pairs = c("duplicates.flagged")
+    messages = []
+    if members["replays_skipped"] or claims["replays_skipped"]:
+        messages.append(
+            f"{members['replays_skipped']} member and {claims['replays_skipped']} claim records "
+            "were already processed in an earlier run and were skipped (no changes)."
+        )
+    if pairs:
+        messages.append(
+            f"{pairs} possible duplicate pair(s) flagged for manual review. "
+            "Records were NOT automatically merged."
+        )
+    rejected = members["rejected_invalid"] + claims["rejected_invalid"]
+    if rejected:
+        messages.append(f"{rejected} invalid record(s) rejected to the dead-letter table.")
+    return {
+        "members": members,
+        "claims": claims,
+        "possible_duplicates": {
+            "new_pairs_flagged_for_review": pairs,
+            "auto_merged": 0,
+            "note": "Flagged for manual review only; records are never merged automatically.",
+        },
+        "scope": "This tenant only. Records are never compared or merged across tenants.",
+        "messages": messages,
+    }
 
 
 DATA_DIR = Path(os.getenv("DATA_DIR", Path(__file__).resolve().parents[2] / "data"))
